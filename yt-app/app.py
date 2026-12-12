@@ -146,34 +146,67 @@ def rebuild_all_playlists() -> list[str]:
 
         return created
 
-
-def download_worker(url, fmt, subdir):
-    target_dir = get_target_dir(subdir)
-    os.makedirs(target_dir, exist_ok=True)
-
-    ydl_opts = {
+def build_ydl_opts(target_dir: str, fmt: str, player_client: str | None) -> dict:
+    opts = {
         'outtmpl': os.path.join(target_dir, '%(title)s [%(id)s].%(ext)s'),
         'noplaylist': True,
         'js_runtimes': {'node': {}},
-        'extractor_args': {'youtube': {'player_client': ['android']}},
+        'remote_components': ['ejs:github'],
         'logger': WebLogger(),
     }
 
+    if player_client:
+        opts['extractor_args'] = {
+            'youtube': {
+                'player_client': [player_client],
+            }
+        }
+
     if fmt == "mp3":
-        ydl_opts['format'] = 'bestaudio/best'
-        ydl_opts['postprocessors'] = [{
+        opts['format'] = 'bestaudio/best'
+        opts['postprocessors'] = [{
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'mp3',
             'preferredquality': '192',
         }]
     else:
-        ydl_opts['format'] = 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv+ba/b'
-        ydl_opts['merge_output_format'] = 'mp4'
+        opts['format'] = 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv+ba/b'
+        opts['merge_output_format'] = 'mp4'
+
+    return opts
+
+def download_worker(url, fmt, subdir):
+    target_dir = get_target_dir(subdir)
+    os.makedirs(target_dir, exist_ok=True)
+
+    # Kolejność prób:
+    # 1. Domyślny zestaw yt-dlp bez 'android' (gdy android łapie SABR)
+    # 2. 'android' jako awaria (gdy domyślny zestaw jest blokowany)
+    # 3. 'tv' jako dodatkowy fallback
+    client_attempts = ["default,-android", "android", "tv"]
 
     try:
         log_queue.put(f"=== ROZPOCZĘTO POBIERANIE ({fmt.upper()}) do: {target_dir} ===")
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+
+        last_err = None
+        downloaded = False
+
+        for idx, client_spec in enumerate(client_attempts, start=1):
+            try:
+                if idx > 1:
+                    log_queue.put(f"Ponawiam próbę ({idx}/{len(client_attempts)}) z player_client={client_spec}...")
+                ydl_opts = build_ydl_opts(target_dir, fmt, client_spec)
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([url])
+                downloaded = True
+                break
+            except Exception as err:
+                last_err = err
+                log_queue.put(f"OSTRZEŻENIE: Próba dla player_client={client_spec} nieudana: {err}")
+
+        if not downloaded:
+            raise last_err if last_err else RuntimeError("Nie udało się pobrać materiału.")
+
         log_queue.put("=== POBIERANIE ZAKOŃCZONE SUKCESEM ===")
         rebuilt = rebuild_all_playlists()
         log_queue.put(f"Zaktualizowano playlisty ({len(rebuilt)}): {', '.join(rebuilt) if rebuilt else 'brak'}")
